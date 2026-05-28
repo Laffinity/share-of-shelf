@@ -6,9 +6,12 @@ import re
 import unicodedata
 import tempfile
 import os
+import html
 import cv2
 import pandas as pd
 import plotly.graph_objects as go
+import requests
+from urllib.parse import urlparse
 
 # ── Configuración ──────────────────────────────────────────────────────────────
 NUESTRAS_MARCAS = {
@@ -22,6 +25,31 @@ COLORES_SEG  = {
     "Maxi-Medium": "#E8472C", "Mini": "#FF9800",
     "Esterilizado": "#2196F3", "No Esterilizado": "#26A69A", "N/A": "#BDBDBD",
 }
+
+# ── Constantes globales ────────────────────────────────────────────────────────
+MODEL                = "claude-opus-4-5"
+ALLOWED_MEDIA_TYPES  = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
+ALLOWED_OLLAMA_HOSTS = frozenset({"localhost", "127.0.0.1"})
+MAX_FRAMES           = 20
+PRECIO_INPUT         = 15.0 / 1_000_000   # $ por token input  (claude-opus-4-5)
+PRECIO_OUTPUT        = 75.0 / 1_000_000   # $ por token output (claude-opus-4-5)
+FX_USD_EUR           = 0.92               # USD → EUR aproximado
+
+# ── Provider config ────────────────────────────────────────────────────────────
+PROVIDERS = ["Claude (Anthropic)", "HuggingFace Inference API", "Ollama (local)"]
+
+HF_MODELS = [
+    "Qwen/Qwen2.5-VL-7B-Instruct",
+    "meta-llama/Llama-3.2-11B-Vision-Instruct",
+    "microsoft/Phi-4-multimodal-instruct",
+]
+
+OLLAMA_MODELS = [
+    "qwen2.5vl:7b",
+    "llama3.2-vision:11b",
+    "llava:13b",
+    "moondream",
+]
 
 def normalizar(texto: str) -> str:
     return unicodedata.normalize("NFD", texto.lower()).encode("ascii", "ignore").decode("ascii")
@@ -62,14 +90,27 @@ Devuelve ÚNICAMENTE un JSON válido, sin texto adicional:
   "notas": ""
 }"""
 
-# ── Función análisis imagen ────────────────────────────────────────────────────
-def analizar_imagen(image_bytes: bytes, media_type: str = "image/jpeg") -> dict:
-    api_key = st.secrets.get("ANTHROPIC_API_KEY")
+# ── JSON parsing helper ────────────────────────────────────────────────────────
+def _parse_response(raw: str) -> dict:
+    if "```" in raw:
+        m = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+        if m:
+            raw = m.group(1).strip()
+    st.session_state["debug_raw"] = raw
+    return json.loads(raw)
+
+# ── Backend: Claude ────────────────────────────────────────────────────────────
+def _analizar_claude(image_bytes: bytes, media_type: str) -> dict:
+    api_key = st.secrets.get("ANTHROPIC_API_KEY", "") or st.session_state.get("_api_key", "")
+    if not api_key:
+        st.error("❌ Introduce tu API Key de Anthropic en la barra lateral izquierda.")
+        st.stop()
+
     client  = anthropic.Anthropic(api_key=api_key)
     img_b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
 
     msg = client.messages.create(
-        model="claude-opus-4-5",
+        model=MODEL,
         max_tokens=4000,
         messages=[{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_b64}},
@@ -77,31 +118,97 @@ def analizar_imagen(image_bytes: bytes, media_type: str = "image/jpeg") -> dict:
         ]}],
     )
 
-    raw = msg.content[0].text.strip()
-    if "```" in raw:
-        m = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
-        if m:
-            raw = m.group(1).strip()
-
-    # Debug: guardar respuesta en session_state para inspección
-    st.session_state["debug_raw"] = raw
-
-    result = json.loads(raw)
-    result["_usage"] = {
-        "input_tokens":  msg.usage.input_tokens,
-        "output_tokens": msg.usage.output_tokens,
-    }
+    result = _parse_response(msg.content[0].text.strip())
+    result["_usage"]    = {"input_tokens": msg.usage.input_tokens, "output_tokens": msg.usage.output_tokens}
+    result["_provider"] = "claude"
     return result
 
-# ── Función análisis vídeo ─────────────────────────────────────────────────────
+# ── Backend: HuggingFace Inference API ────────────────────────────────────────
+def _analizar_hf(image_bytes: bytes, media_type: str) -> dict:
+    from huggingface_hub import InferenceClient
+
+    hf_token = st.session_state.get("_hf_token", "")
+    hf_model = st.session_state.get("_hf_model", HF_MODELS[0])
+    if not hf_token:
+        st.error("❌ Introduce tu HuggingFace token en la barra lateral.")
+        st.stop()
+
+    client   = InferenceClient(token=hf_token)
+    img_b64  = base64.standard_b64encode(image_bytes).decode("utf-8")
+    data_url = f"data:{media_type};base64,{img_b64}"
+
+    response = client.chat_completion(
+        model=hf_model,
+        messages=[{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": data_url}},
+            {"type": "text",      "text": PROMPT},
+        ]}],
+        max_tokens=4000,
+    )
+
+    result = _parse_response(response.choices[0].message.content.strip())
+    result["_provider"] = "hf"
+    return result
+
+# ── Backend: Ollama (local) ────────────────────────────────────────────────────
+def _analizar_ollama(image_bytes: bytes, media_type: str) -> dict:
+    ollama_url   = st.session_state.get("_ollama_url", "http://localhost:11434")
+    ollama_model = st.session_state.get("_ollama_model", OLLAMA_MODELS[0])
+
+    parsed_host = urlparse(ollama_url).hostname or ""
+    if parsed_host not in ALLOWED_OLLAMA_HOSTS:
+        st.error(f"❌ URL de Ollama no permitida. Solo se aceptan conexiones a localhost / 127.0.0.1.")
+        st.stop()
+
+    img_b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
+
+    try:
+        response = requests.post(
+            f"{ollama_url}/api/chat",
+            json={
+                "model":    ollama_model,
+                "messages": [{"role": "user", "content": PROMPT, "images": [img_b64]}],
+                "stream":   False,
+                "format":   "json",
+                "options":  {"num_predict": 4000},
+            },
+            timeout=180,
+        )
+        response.raise_for_status()
+    except requests.exceptions.ConnectionError:
+        st.error(f"❌ No se puede conectar a Ollama en {ollama_url}. ¿Está en ejecución?")
+        st.stop()
+    except requests.exceptions.Timeout:
+        st.error("❌ Ollama tardó demasiado. Prueba con un modelo más pequeño.")
+        st.stop()
+
+    result = _parse_response(response.json()["message"]["content"].strip())
+    result["_provider"] = "ollama"
+    return result
+
+# ── Dispatcher ─────────────────────────────────────────────────────────────────
+def analizar_imagen(image_bytes: bytes, media_type: str = "image/jpeg") -> dict:
+    if media_type not in ALLOWED_MEDIA_TYPES:
+        st.error(f"❌ Tipo de archivo no soportado: {media_type}. Usa JPG, PNG o WEBP.")
+        st.stop()
+
+    provider = st.session_state.get("_provider", PROVIDERS[0])
+    if provider == "Claude (Anthropic)":
+        return _analizar_claude(image_bytes, media_type)
+    elif provider == "HuggingFace Inference API":
+        return _analizar_hf(image_bytes, media_type)
+    else:
+        return _analizar_ollama(image_bytes, media_type)
+
+# ── Extracción de frames (capped at MAX_FRAMES) ────────────────────────────────
 def extraer_frames(video_path: str, intervalo_s: int) -> list[bytes]:
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     step = int(fps * intervalo_s)
-    frames = []
+    frames: list[bytes] = []
     idx = 0
-    while idx < total_frames:
+    while idx < total_frames and len(frames) < MAX_FRAMES:
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ret, frame = cap.read()
         if not ret:
@@ -113,24 +220,31 @@ def extraer_frames(video_path: str, intervalo_s: int) -> list[bytes]:
     return frames
 
 # ── Coste tokens ──────────────────────────────────────────────────────────────
-PRECIO_INPUT  = 15.0 / 1_000_000   # $ por token input  (claude-opus-4-5)
-PRECIO_OUTPUT = 75.0 / 1_000_000   # $ por token output (claude-opus-4-5)
-
-def mostrar_tokens(input_tokens: int, output_tokens: int, n_frames: int = 1):
-    coste = input_tokens * PRECIO_INPUT + output_tokens * PRECIO_OUTPUT
-    coste_eur = coste * 0.92  # USD → EUR aprox.
+def mostrar_tokens(input_tokens: int, output_tokens: int, n_frames: int = 1, provider: str = "claude") -> None:
     label = f"{n_frames} frame{'s' if n_frames > 1 else ''}" if n_frames > 1 else "análisis"
+    if provider != "claude":
+        provider_label = html.escape({"hf": "HuggingFace", "ollama": "Ollama"}.get(provider, provider))
+        st.markdown(f"""
+        <div style="background:#f0fff4;border:1px solid #b7ebc8;border-radius:10px;
+                    padding:12px 18px;margin-top:12px;font-size:0.85rem;color:#444;">
+            ✅ <b>Análisis completado</b> ({html.escape(label)}) &nbsp;|&nbsp;
+            💶 Coste: <b>Gratis</b> · Proveedor: <b>{provider_label}</b>
+        </div>""", unsafe_allow_html=True)
+        return
+
+    coste     = input_tokens * PRECIO_INPUT + output_tokens * PRECIO_OUTPUT
+    coste_eur = coste * FX_USD_EUR
     st.markdown(f"""
     <div style="background:#f0f7ff;border:1px solid #cce0ff;border-radius:10px;
                 padding:12px 18px;margin-top:12px;font-size:0.85rem;color:#444;">
-        🔢 <b>Tokens consumidos</b> ({label}) &nbsp;|&nbsp;
+        🔢 <b>Tokens consumidos</b> ({html.escape(label)}) &nbsp;|&nbsp;
         ⬆️ Input: <b>{input_tokens:,}</b> &nbsp;·&nbsp;
         ⬇️ Output: <b>{output_tokens:,}</b> &nbsp;·&nbsp;
         💶 Coste: <b>~{coste_eur:.3f} €</b>
     </div>""", unsafe_allow_html=True)
 
 # ── Helpers de gráficos ────────────────────────────────────────────────────────
-def bar_chart(x, y, colores, customdata, ylabel="Share (%)", hover_extra="", height=320):
+def bar_chart(x, y, colores, customdata, ylabel: str = "Share (%)", hover_extra: str = "", height: int = 320):
     fig = go.Figure(go.Bar(
         x=x, y=y, marker_color=colores,
         text=[f"{v:.1f}%" for v in y], textposition="outside",
@@ -144,7 +258,7 @@ def bar_chart(x, y, colores, customdata, ylabel="Share (%)", hover_extra="", hei
     )
     return fig
 
-def stacked_chart(pivot, colores_dict, ylabel="Facings", height=280):
+def stacked_chart(pivot, colores_dict: dict, ylabel: str = "Facings", height: int = 280):
     fig = go.Figure()
     for col in pivot.columns:
         fig.add_trace(go.Bar(name=col, x=pivot.index, y=pivot[col],
@@ -156,19 +270,15 @@ def stacked_chart(pivot, colores_dict, ylabel="Facings", height=280):
     return fig
 
 # ── Mostrar resultados ─────────────────────────────────────────────────────────
-def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = ""):
-
+def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = "") -> None:
     df["es_nuestra"] = df["marca"].apply(es_nuestra)
 
-    # ── SoS por facings
     total_facings = df["facings"].sum()
     df["sos_facings"] = (df["facings"] / total_facings * 100).round(1) if total_facings > 0 else 0
 
-    # ── SoS por ancho relativo
     total_ancho = df["ancho_relativo"].sum()
     df["sos_ancho"] = (df["ancho_relativo"] / total_ancho * 100).round(1) if total_ancho > 0 else 0
 
-    # Agrupado por marca para KPIs
     df_marca = df.groupby(["marca", "es_nuestra"], as_index=False).agg(
         facings=("facings", "sum"),
         ancho=("ancho_relativo", "sum"),
@@ -184,13 +294,12 @@ def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = ""):
     precios_v = df["precio"].dropna()
     precio_medio = precios_v.mean() if not precios_v.empty else None
 
-    # ── KPIs ──────────────────────────────────────────────────────
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.markdown(f'<div class="metric-card"><div class="metric-value">{sos_nuestras_ancho:.1f}%</div><div class="metric-label">SoS por ancho</div></div>', unsafe_allow_html=True)
     k2.markdown(f'<div class="metric-card"><div class="metric-value">{sos_nuestras_facings:.1f}%</div><div class="metric-label">SoS por facings</div></div>', unsafe_allow_html=True)
     k3.markdown(f'<div class="metric-card"><div class="metric-value">{n_marcas}</div><div class="metric-label">Marcas</div></div>', unsafe_allow_html=True)
     k4.markdown(f'<div class="metric-card"><div class="metric-value">{n_promos}</div><div class="metric-label">En promoción</div></div>', unsafe_allow_html=True)
-    precio_str = f"{precio_medio:.2f}€" if precio_medio else "—"
+    precio_str = f"{precio_medio:.2f}€" if precio_medio is not None else "—"
     k5.markdown(f'<div class="metric-card"><div class="metric-value">{precio_str}</div><div class="metric-label">Precio medio</div></div>', unsafe_allow_html=True)
 
     if notas:
@@ -200,7 +309,6 @@ def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = ""):
 
     st.divider()
 
-    # ── Tabs ──────────────────────────────────────────────────────
     tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
         "Por marca", "Por tecnología", "Por pet", "Por segmento",
         "Precios", "Promociones", "Detalle"
@@ -217,7 +325,6 @@ def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = ""):
         ), use_container_width=True)
 
     with tab2:
-        col_sos2 = col_sos  # sigue el mismo modo
         df_tech = df.groupby("tecnologia", as_index=False).agg(facings=("facings","sum"), ancho=("ancho_relativo","sum"))
         df_tech["sos"] = (df_tech["ancho"] / total_ancho * 100).round(1)
         df_tech = df_tech.sort_values("ancho", ascending=False)
@@ -263,7 +370,6 @@ def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = ""):
         if df_precio.empty:
             st.info("No se detectaron precios en esta imagen.")
         else:
-            # Precio medio por marca
             df_pm = df_precio.groupby(["marca","es_nuestra"], as_index=False)["precio"].mean().round(2)
             df_pm = df_pm.sort_values("precio")
             colores_pm = ["#E8472C" if v else "#BDBDBD" for v in df_pm["es_nuestra"]]
@@ -281,8 +387,6 @@ def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = ""):
                 margin=dict(t=40, b=10), height=340,
             )
             st.plotly_chart(fig_p, use_container_width=True)
-
-            # Tabla precio por producto
             st.markdown("**Precios por producto**")
             df_ptab = df_precio[["marca","pet","tecnologia","formato","precio","promocion"]].copy()
             df_ptab.columns = ["Marca","Pet","Tecnología","Formato","Precio (€)","Promoción"]
@@ -297,8 +401,6 @@ def mostrar_resultados(df: pd.DataFrame, notas: str, origen: str = ""):
             df_ptab = df_promo[["marca","pet","tecnologia","segmento","formato","precio","promocion"]].copy()
             df_ptab.columns = ["Marca","Pet","Tecnología","Segmento","Formato","Precio (€)","Promoción"]
             st.dataframe(df_ptab, hide_index=True, use_container_width=True)
-
-            # SoS de productos en promo vs no promo
             ancho_promo    = df_promo["ancho_relativo"].sum()
             ancho_no_promo = total_ancho - ancho_promo
             fig_pie = go.Figure(go.Pie(
@@ -328,6 +430,60 @@ st.markdown("""
     .metric-value { font-size:1.8rem; font-weight:700; color:#E8472C; }
     .metric-label { font-size:0.8rem; color:#6c757d; margin-top:4px; }
 </style>""", unsafe_allow_html=True)
+
+# ── Sidebar ────────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.image("https://cdn-icons-png.flaticon.com/512/3514/3514447.png", width=60)
+    st.title("Share of Shelf")
+    st.divider()
+
+    provider = st.selectbox("🤖 Proveedor de IA", PROVIDERS, key="_provider")
+
+    if provider == "Claude (Anthropic)":
+        if not st.secrets.get("ANTHROPIC_API_KEY", ""):
+            st.markdown("### 🔑 API Key de Anthropic")
+            user_key = st.text_input(
+                "Pega tu API Key aquí",
+                type="password",
+                placeholder="sk-ant-api03-...",
+                help="Obtén tu key gratuita en console.anthropic.com",
+                label_visibility="collapsed",
+            )
+            if user_key:
+                st.session_state["_api_key"] = user_key
+                st.success("✅ Key guardada para esta sesión")
+            else:
+                st.warning("Introduce tu API Key para analizar imágenes")
+            st.markdown("[Obtener API Key →](https://console.anthropic.com)", unsafe_allow_html=False)
+
+    elif provider == "HuggingFace Inference API":
+        st.markdown("### 🔑 HuggingFace Token")
+        hf_token = st.text_input(
+            "Token",
+            type="password",
+            placeholder="hf_...",
+            help="Genera un token en huggingface.co/settings/tokens (rol: Read)",
+            label_visibility="collapsed",
+            key="_hf_token",
+        )
+        if hf_token:
+            st.success("✅ Token guardado")
+        else:
+            st.warning("Introduce tu token de HuggingFace")
+
+        hf_model = st.selectbox("Modelo", HF_MODELS, key="_hf_model")
+        st.caption("⚠️ Tier gratuito: ~200 peticiones/día. Algunos modelos requieren HF Pro.")
+
+    else:  # Ollama
+        st.markdown("### Ollama (local)")
+        st.text_input("URL del servidor", value="http://localhost:11434", key="_ollama_url")
+        st.selectbox("Modelo", OLLAMA_MODELS, key="_ollama_model")
+        st.caption("Instala Ollama en ollama.com y ejecuta: `ollama pull qwen2.5vl:7b`")
+        st.info("Requiere GPU con ≥6GB VRAM para velocidad aceptable.")
+
+    st.divider()
+    provider_label = provider.split(" (")[0]
+    st.caption(f"Powered by {provider_label} · Affinity Petcare")
 
 st.title("🛒 Share of Shelf Analyzer")
 st.divider()
@@ -359,7 +515,6 @@ if modo == "📷 Foto":
                 try:
                     data = analizar_imagen(uploaded.getvalue(), uploaded.type)
                     df   = pd.DataFrame(data["productos"])
-                    # Asegurar columnas opcionales
                     for col in ["formato","precio","promocion","ancho_relativo"]:
                         if col not in df.columns:
                             df[col] = None
@@ -367,9 +522,10 @@ if modo == "📷 Foto":
                     df["precio"]         = pd.to_numeric(df["precio"],         errors="coerce")
                     mostrar_resultados(df, data.get("notas", ""))
                     u = data.get("_usage", {})
-                    mostrar_tokens(u.get("input_tokens", 0), u.get("output_tokens", 0))
+                    mostrar_tokens(u.get("input_tokens", 0), u.get("output_tokens", 0),
+                                   provider=data.get("_provider", "claude"))
 
-                    with st.expander("🔍 Ver respuesta bruta de Claude (debug)"):
+                    with st.expander("🔍 Ver respuesta bruta de la IA (debug)"):
                         st.code(st.session_state.get("debug_raw", ""), language="json")
 
                 except json.JSONDecodeError as e:
@@ -406,8 +562,14 @@ else:
             duracion_s = n_frames / fps_vid
             cap.release()
 
-            n_analizar = max(1, int(duracion_s / intervalo))
-            st.info(f"⏱ Duración: **{duracion_s:.0f}s** · Se analizarán **{n_analizar} frames** · Tiempo estimado: ~{n_analizar * 8}s")
+            n_analizar = min(MAX_FRAMES, max(1, int(duracion_s / intervalo)))
+            coste_est  = n_analizar * 0.20 * FX_USD_EUR
+            st.info(
+                f"⏱ Duración: **{duracion_s:.0f}s** · "
+                f"Se analizarán **{n_analizar} frames** (máx. {MAX_FRAMES}) · "
+                f"Coste estimado: **~{coste_est:.2f} €** · "
+                f"Tiempo estimado: ~{n_analizar * 8}s"
+            )
             analizar_video = st.button("🎬 Analizar vídeo", type="primary", use_container_width=True)
         else:
             st.info("👆 Sube un vídeo para comenzar")
@@ -418,14 +580,16 @@ else:
         st.subheader("📊 Resultados")
 
         if video_file and analizar_video and tmp_path:
+            failed_frames: list[int] = []
             try:
                 frames = extraer_frames(tmp_path, intervalo)
-                todos_productos = []
-                notas_todas     = []
+                todos_productos: list[dict] = []
+                notas_todas:     list[str]  = []
 
                 progress = st.progress(0, text="Analizando frames…")
                 total_input_tokens  = 0
                 total_output_tokens = 0
+                last_provider       = "claude"
 
                 for i, frame_bytes in enumerate(frames):
                     progress.progress((i + 1) / len(frames), text=f"Frame {i+1} de {len(frames)}…")
@@ -437,15 +601,18 @@ else:
                         u = data.get("_usage", {})
                         total_input_tokens  += u.get("input_tokens",  0)
                         total_output_tokens += u.get("output_tokens", 0)
-                    except Exception:
-                        pass
+                        last_provider        = data.get("_provider", "claude")
+                    except Exception as frame_err:
+                        failed_frames.append(i + 1)
+                        st.warning(f"⚠️ Frame {i+1} no procesado: {frame_err}")
 
                 progress.empty()
-                os.unlink(tmp_path)
 
                 if not todos_productos:
                     st.error("No se pudieron analizar los frames.")
                 else:
+                    if failed_frames:
+                        st.warning(f"⚠️ {len(failed_frames)} frame(s) fallidos: {failed_frames}")
                     df_total = pd.DataFrame(todos_productos)
                     for col in ["formato","precio","promocion","ancho_relativo"]:
                         if col not in df_total.columns:
@@ -453,7 +620,10 @@ else:
                     df_total["ancho_relativo"] = pd.to_numeric(df_total["ancho_relativo"], errors="coerce").fillna(1)
                     df_total["precio"]         = pd.to_numeric(df_total["precio"],         errors="coerce")
 
-                    df_agg = df_total.groupby(["marca","pet","tecnologia","segmento","formato"], as_index=False, dropna=False).agg(
+                    df_agg = df_total.groupby(
+                        ["marca","pet","tecnologia","segmento","formato"],
+                        as_index=False, dropna=False
+                    ).agg(
                         facings=("facings","sum"),
                         ancho_relativo=("ancho_relativo","sum"),
                         precio=("precio","mean"),
@@ -463,13 +633,17 @@ else:
                     st.success(f"✅ {len(frames)} frames analizados")
                     mostrar_resultados(df_agg, notas,
                                        origen=f"Resultado acumulado de {len(frames)} frames (intervalo: {intervalo}s)")
-                    mostrar_tokens(total_input_tokens, total_output_tokens, n_frames=len(frames))
+                    mostrar_tokens(total_input_tokens, total_output_tokens,
+                                   n_frames=len(frames), provider=last_provider)
 
                     with st.expander("🔍 Ver respuesta bruta del último frame (debug)"):
                         st.code(st.session_state.get("debug_raw", ""), language="json")
 
             except Exception as e:
                 st.error(f"❌ Error inesperado: {e}")
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
 
         elif not video_file:
             st.markdown('<div style="text-align:center;padding:60px 20px;color:#adb5bd"><div style="font-size:3rem">🎬</div><div>Los resultados aparecerán aquí</div></div>', unsafe_allow_html=True)
